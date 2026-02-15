@@ -1,0 +1,442 @@
+## 一、项目结构
+
+```
+zenith_craft
+├── src/main/java/com/example/zenith_craft/
+│   ├── TaczCheatMod.java          # 主入口
+│   ├── config/
+│   │   └── CheatConfig.java       # 配置管理
+│   ├── modules/
+│   │   ├── AimbotModule.java      # 自瞄模块
+│   │   ├── ESPModule.java         # 透视模块
+│   │   ├── GuidedBulletModule.java # 制导子弹
+│   │   ├── MagicBulletModule.java # 魔法子弹
+│   │   └── AntiAimModule.java     # 反自瞄
+│   ├── render/
+│   │   ├── ESPRenderer.java       # 透视渲染
+│   │   └── AimCircleRenderer.java # 自瞄范围圆圈渲染
+│   ├── util/
+│   │   ├── PlayerUtils.java       # 玩家工具类
+│   │   └── RotationUtils.java     # 旋转计算
+│   └── event/
+│       ├── TickHandler.java       # Tick事件处理
+│       └── RenderHandler.java     # 渲染事件处理
+└── src/main/resources/
+    └── META-INF/mods.toml
+```
+
+---
+
+## 二、核心模块逻辑设计
+
+### 1. 自瞄模块
+
+```java
+/**
+ * 自瞄逻辑核心流程：
+ * 1. 获取屏幕中心一定范围内的所有实体
+ * 2. 根据优先级排序（距离、血量、角度）
+ * 3. 平滑旋转视角到目标
+ * 4. 可选：自动开火
+ */
+public class AimbotModule {
+    
+    private float aimRadius = 50f; // 屏幕中心半径（像素）
+    private float smoothFactor = 5f; // 平滑系数
+    private boolean autoFire = false;
+    
+    public void onTick(Player player) {
+        if (!enabled) return;
+        
+        // Step 1: 获取屏幕范围内可瞄准的目标
+        List<Entity> targets = getTargetsInCircle(player, aimRadius);
+        
+        // Step 2: 选择最优目标
+        Entity bestTarget = selectBestTarget(player, targets);
+        
+        if (bestTarget != null) {
+            // Step 3: 计算需要旋转的角度
+            Rotation needed = calculateRotation(player, bestTarget);
+            
+            // Step 4: 平滑应用旋转（防止被检测）
+            applySmoothRotation(player, needed, smoothFactor);
+            
+            // Step 5: 可选自动开火
+            if (autoFire && isCrosshairOnTarget(player, bestTarget)) {
+                triggerAutoFire();
+            }
+        }
+    }
+    
+    // 获取圆形范围内的目标
+    private List<Entity> getTargetsInCircle(Player player, float radius) {
+        List<Entity> result = new ArrayList<>();
+        Vec3 playerLook = player.getLookAngle();
+        
+        for (Entity entity : getNearbyEntities(player, 100)) {
+            if (!isValidTarget(entity)) continue;
+            
+            // 将实体位置投影到屏幕，计算与中心距离
+            Vec2 screenPos = worldToScreen(entity.position());
+            float distance = screenPos.distanceTo(screenCenter);
+            
+            if (distance <= radius) {
+                result.add(entity);
+            }
+        }
+        return result;
+    }
+    
+    // 目标优先级选择
+    private Entity selectBestTarget(Player player, List<Entity> targets) {
+        return targets.stream()
+            .min((a, b) -> {
+                // 优先级：角度 < 距离 < 血量
+                double angleA = getAngleToEntity(player, a);
+                double angleB = getAngleToEntity(player, b);
+                return Double.compare(angleA, angleB);
+            })
+            .orElse(null);
+    }
+}
+```
+
+### 2. 透视模块 (ESP)
+
+```java
+/**
+ * 透视逻辑：
+ * 1. 遍历所有实体
+ * 2. 通过RenderType创建透视渲染层
+ * 3. 绘制边框/骨骼/名称等信息
+ */
+public class ESPModule {
+    
+    private boolean showPlayers = true;
+    private boolean showMobs = false;
+    private boolean showItems = true;
+    private BoxStyle boxStyle = BoxStyle._2D; // 2D/3D框
+    
+    @SubscribeEvent
+    public void onRenderWorld(RenderLevelStageEvent event) {
+        if (!enabled) return;
+        
+        // 获取所有需要渲染的实体
+        for (Entity entity : getVisibleEntities()) {
+            // 渲染类型判断
+            if (entity instanceof Player && showPlayers) {
+                renderPlayerESP(entity, event.getPoseStack());
+            }
+        }
+    }
+    
+    private void renderPlayerESP(Entity entity, PoseStack poseStack) {
+        // 方案1: 使用RenderType.create() 自定义透明渲染层
+        // 方案2: 禁用深度测试
+        
+        RenderSystem.disableDepthTest(); // 关键：禁用深度测试实现透视
+        
+        // 绘制2D方框
+        if (boxStyle == BoxStyle._2D) {
+            draw2DBox(entity, poseStack);
+        } else {
+            draw3DBox(entity, poseStack);
+        }
+        
+        // 绘制骨骼
+        drawSkeleton(entity, poseStack);
+        
+        // 绘制信息（名字、距离、血量）
+        drawInfoTag(entity, poseStack);
+        
+        RenderSystem.enableDepthTest();
+    }
+    
+    // 3D透视方框
+    private void draw3DBox(Entity entity, PoseStack poseStack) {
+        AABB box = entity.getBoundingBox();
+        
+        // 世界坐标转屏幕坐标，绘制线框
+        BufferBuilder buffer = Tesselator.getInstance().getBuilder();
+        buffer.begin(VertexFormat.Mode.DEBUG_LINES, DefaultVertexFormat.POSITION_COLOR);
+        
+        // 绘制盒子的12条边...
+        // 根据血量/距离改变颜色
+        
+        BufferUploader.draw(buffer.end());
+    }
+}
+```
+
+### 3. 制导子弹模块
+
+```java
+/**
+ * 制导子弹逻辑：
+ * 1. 拦截TACZ的子弹生成事件
+ * 2. 修改子弹的运动向量，使其追踪目标
+ * 3. 每tick更新子弹朝向
+ */
+public class GuidedBulletModule {
+    
+    private float turnRate = 0.5f; // 转向速率
+    private Entity currentTarget = null;
+    
+    @SubscribeEvent
+    public void onBulletSpawn(EntityJoinLevelEvent event) {
+        if (!enabled) return;
+        if (!(event.getEntity() instanceof TaczBulletEntity bullet)) return;
+        
+        // 标记为制导子弹
+        bullet.getPersistentData().putBoolean("Guided", true);
+    }
+    
+    @SubscribeEvent
+    public void onBulletTick(TickEvent.ServerTickEvent event) {
+        if (!enabled) return;
+        
+        // 遍历所有制导子弹
+        for (Entity entity : getGuidedBullets()) {
+            TaczBulletEntity bullet = (TaczBulletEntity) entity;
+            
+            // 获取目标
+            Entity target = findNearestTarget(bullet);
+            if (target == null) continue;
+            
+            // 计算转向
+            Vec3 bulletPos = bullet.position();
+            Vec3 targetPos = target.position().add(0, target.getEyeHeight() / 2, 0);
+            Vec3 direction = targetPos.subtract(bulletPos).normalize();
+            
+            // 平滑转向（模拟制导）
+            Vec3 currentVel = bullet.getDeltaMovement();
+            Vec3 newVel = lerp(currentVel, direction, turnRate);
+            
+            bullet.setDeltaMovement(newVel);
+        }
+    }
+    
+    private Entity findNearestTarget(TaczBulletEntity bullet) {
+        return bullet.level().getEntities(bullet, bullet.getBoundingBox().inflate(50), 
+            e -> e instanceof LivingEntity && e != bullet.getOwner())
+            .stream()
+            .min(Comparator.comparingDouble(e -> e.distanceToSqr(bullet)))
+            .orElse(null);
+    }
+}
+```
+
+### 4. 魔法子弹模块
+
+```java
+/**
+ * 魔法子弹逻辑：
+ * 1. 子弹发射后直接命中目标
+ * 2. 无视弹道、重力、障碍物
+ */
+public class MagicBulletModule {
+    
+    @SubscribeEvent
+    public void onBulletHit(ProjectileImpactEvent event) {
+        if (!enabled) return;
+        
+        // 方案1: 直接修改命中判定
+        // 让子弹必定命中准星下的实体
+        
+        EntityProjectile bullet = (EntityProjectile) event.getEntity();
+        Player shooter = (Player) bullet.getOwner();
+        
+        // 获取准星指向的实体
+        Entity target = rayTraceEntity(shooter, 100);
+        
+        if (target != null) {
+            // 直接对目标造成伤害
+            DamageSource source = DamageSource.arrow(bullet, shooter);
+            target.hurt(source, calculateDamage(bullet));
+            
+            // 取消原版命中逻辑
+            event.setCanceled(true);
+            
+            // 移除子弹
+            bullet.discard();
+        }
+    }
+    
+    // 或者：拦截TACZ射击事件，直接伤害
+    @SubscribeEvent
+    public void onGunFire(GunFireEvent event) {
+        if (!enabled) return;
+        
+        Player shooter = event.getShooter();
+        Entity target = rayTraceEntity(shooter, 200);
+        
+        if (target != null) {
+            // 直接造成伤害，跳过子弹生成
+            target.hurt(DamageSource.playerAttack(shooter), getWeaponDamage(shooter));
+        }
+    }
+}
+```
+
+### 5. 反自瞄模块
+
+```java
+/**
+ * 反自瞄逻辑：
+ * 1. 欺骗服务器端的视角数据
+ * 2. 发送假的玩家位置/朝向信息
+ * 3. 让别人的自瞄无法正确锁定
+ */
+public class AntiAimModule {
+    
+    private AntiAimMode mode = AntiAimMode.JITTER;
+    private float fakeYaw = 0f;
+    private float fakePitch = 0f;
+    
+    @SubscribeEvent
+    public void onSendPacket(PacketEvent.Outgoing event) {
+        if (!enabled) return;
+        
+        // 拦截发送给服务器的移动/旋转包
+        if (event.getPacket() instanceof ServerboundMovePlayerPacket packet) {
+            // 修改发送给服务器的视角
+            switch (mode) {
+                case JITTER -> {
+                    // 随机抖动
+                    fakeYaw = player.yRot + random.nextInt(180) - 90;
+                    fakePitch = random.nextInt(180) - 90;
+                }
+                case SPIN -> {
+                    // 快速旋转
+                    fakeYaw += 30f;
+                }
+                case DOWN -> {
+                    // 假装低头
+                    fakePitch = 90f;
+                }
+            }
+            
+            // 发送假数据
+            // 注意：这需要在Mixins层面修改包内容
+        }
+    }
+    
+    // 在客户端保持正常视角显示
+    @SubscribeEvent
+    public void onRenderPlayer(RenderPlayerEvent event) {
+        // 客户端渲染正常视角
+        // 但发送给服务器的是假视角
+    }
+}
+```
+
+---
+
+## 三、渲染圆形瞄准范围
+
+```java
+/**
+ * 在屏幕上绘制自瞄范围圆圈
+ */
+public class AimCircleRenderer {
+    
+    @SubscribeEvent
+    public void onRenderGui(RenderGuiOverlayEvent.Post event) {
+        if (!AimbotModule.enabled) return;
+        
+        Minecraft mc = Minecraft.getInstance();
+        Window window = mc.getWindow();
+        
+        float centerX = window.getGuiScaledWidth() / 2f;
+        float centerY = window.getGuiScaledHeight() / 2f;
+        float radius = AimbotModule.aimRadius;
+        
+        PoseStack poseStack = event.getPoseStack();
+        
+        // 绘制圆圈
+        RenderSystem.disableDepthTest();
+        RenderSystem.enableBlend();
+        
+        // 使用圆形顶点绘制
+        Tesselator tesselator = Tesselator.getInstance();
+        BufferBuilder buffer = tesselator.getBuilder();
+        
+        buffer.begin(VertexFormat.Mode.DEBUG_LINE_STRIP, DefaultVertexFormat.POSITION_COLOR);
+        
+        int segments = 64;
+        for (int i = 0; i <= segments; i++) {
+            float angle = (float) (2 * Math.PI * i / segments);
+            float x = centerX + (float) Math.cos(angle) * radius;
+            float y = centerY + (float) Math.sin(angle) * radius;
+            
+            // 颜色：根据是否有目标改变颜色
+            int color = AimbotModule.hasTarget() ? 0xFFFF0000 : 0xFF00FF00;
+            buffer.vertex(poseStack.last().pose(), x, y, 0).color(color).endVertex();
+        }
+        
+        tesselator.end();
+        
+        RenderSystem.disableBlend();
+        RenderSystem.enableDepthTest();
+    }
+}
+```
+
+---
+
+## 四、主模组入口
+
+```java
+@Mod("taczcheat")
+public class TaczCheatMod {
+    
+    public static final String MOD_ID = "taczcheat";
+    public static final Logger LOGGER = LogUtils.getLogger();
+    
+    public TaczCheatMod(IEventBus modEventBus) {
+        // 注册配置
+        modEventBus.register(CheatConfig.class);
+        
+        // 初始化各模块
+        MinecraftForge.EVENT_BUS.register(AimbotModule.class);
+        MinecraftForge.EVENT_BUS.register(ESPModule.class);
+        MinecraftForge.EVENT_BUS.register(GuidedBulletModule.class);
+        MinecraftForge.EVENT_BUS.register(MagicBulletModule.class);
+        MinecraftForge.EVENT_BUS.register(AntiAimModule.class);
+        
+        // 注册渲染器
+        modEventBus.register(AimCircleRenderer.class);
+        
+        LOGGER.info("TACZ Cheat Mod loaded!");
+    }
+}
+```
+
+---
+
+## 五、关键技术点总结
+
+| 功能 | 关键Hook点 | 技术方案 |
+|------|-----------|---------|
+| 自瞄 | `TickEvent.PlayerTickEvent` | 屏幕坐标转换 + 平滑旋转 |
+| 透视 | `RenderLevelStageEvent` | `disableDepthTest()` |
+| 制导子弹 | TACZ子弹实体Tick | 修改 `DeltaMovement` |
+| 魔法子弹 | `ProjectileImpactEvent` 或 Mixin | 跳过弹道直接伤害 |
+| 反自瞄 | `PacketEvent.Outgoing` | 发送假旋转数据 |
+
+---
+
+## 六、需要的Mixin示例
+
+```java
+@Mixin(ServerboundMovePlayerPacket.class)
+public abstract class MovePacketMixin {
+    
+    @ModifyVariable(method = "<init>", at = @At("RETURN"), argsOnly = true)
+    private static float modifyYaw(float original) {
+        if (AntiAimModule.enabled) {
+            return AntiAimModule.fakeYaw;
+        }
+        return original;
+    }
+}
